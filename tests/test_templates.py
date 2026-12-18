@@ -144,3 +144,76 @@ def test_find_unfilled_placeholders_uses_reported_and_leftover():
     assert find_unfilled_placeholders(
         template, ["other_name"], "Hi {{customer_name}}, order 1234 is shipped."
     ) == ["customer_name"]
+
+def test_similarity_prefers_highest_score_before_priority():
+    lower_score_high_priority = template_from_document(
+        make_template_doc(
+            "a_high_priority", priority=10, embedding=[0.8, 0.6]
+        )
+    )
+    higher_score_low_priority = template_from_document(
+        make_template_doc(
+            "b_best_score", priority=0, embedding=[1.0, 0.0]
+        )
+    )
+
+    selected = select_template_by_similarity(
+        [lower_score_high_priority, higher_score_low_priority],
+        [1.0, 0.0],
+        0.7,
+    )
+
+    assert selected is higher_score_low_priority
+
+
+def test_similarity_same_score_and_priority_breaks_by_template_id():
+    first = template_from_document(
+        make_template_doc("b_second", priority=1, embedding=[1.0, 0.0])
+    )
+    second = template_from_document(
+        make_template_doc("a_first", priority=1, embedding=[1.0, 0.0])
+    )
+
+    assert select_template_by_similarity([first, second], [1.0, 0.0], 0.8) is second
+
+
+def test_similarity_returns_none_when_no_template_meets_threshold():
+    template = template_from_document(
+        make_template_doc(embedding=[0.0, 1.0])
+    )
+    assert select_template_by_similarity([template], [1.0, 0.0], 0.2) is None
+    assert select_template_by_similarity([], [1.0, 0.0], 0.2) is None
+
+
+def test_tag_matching_returns_none_for_empty_templates_or_no_matches():
+    assert select_template_by_tags([], {"product_issue"}) is None
+    template = template_from_document(
+        make_template_doc(tags=["product_issue", "billing"], match="any")
+    )
+    assert select_template_by_tags([template], set()) is None
+    assert select_template_by_tags([template], {"unrelated"}) is None
+
+
+def test_cosine_similarity_handles_opposite_and_zero_vectors():
+    assert cosine_similarity([1.0, 0.0], [-1.0, 0.0]) == pytest.approx(-1.0)
+    assert cosine_similarity([0.0, 0.0], [0.0, 0.0]) == 0.0
+
+
+def test_find_unfilled_placeholders_ignores_unrelated_and_duplicate_reports():
+    template = "Hi {{customer_name}}, your order is ready."
+    assert (
+        find_unfilled_placeholders(
+            template,
+            ["not_in_template", "not_in_template"],
+            "Hi Daniel, your order is ready.",
+        )
+        == []
+    )
+
+
+def test_find_unfilled_placeholders_reports_duplicate_leftover_token():
+    template = "Hi {{customer_name}}, {{customer_name}}."
+    assert find_unfilled_placeholders(template, [], "Hi Daniel, {{customer_name}}.") == [
+        "customer_name"
+    ]
+

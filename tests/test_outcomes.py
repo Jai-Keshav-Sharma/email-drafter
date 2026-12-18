@@ -154,3 +154,54 @@ def test_fallback_uses_delivery_action():
     state = {"outcome": "no_match", "template": None, "error": None}
     resolved = resolve_draft(config, "run1", state)
     assert resolved.response.action == "send"
+
+def test_ready_state_without_result_is_a_failure():
+    config = make_config()
+    resolved = resolve_draft(
+        config,
+        "run-missing",
+        {
+            "outcome": "ready",
+            "template": None,
+            "result": None,
+            "error": None,
+            "missing_placeholders": [],
+        },
+    )
+    assert resolved.failed is True
+    assert resolved.response is None
+    assert "without a draft" in resolved.error
+
+
+def test_unknown_outcome_is_a_failure():
+    resolved = resolve_draft(
+        make_config(), "run-unknown", {"outcome": "something_else"}
+    )
+    assert resolved.failed is True
+    assert resolved.response is None
+    assert "Unexpected graph outcome" in resolved.error
+
+
+def test_fallback_uses_send_action_and_plain_text_for_html_template():
+    config = make_config(
+        delivery="send",
+        fallback={"message": "Fallback message"},
+    )
+    resolved = resolve_draft(
+        config,
+        "run-send",
+        {
+            "outcome": "unfilled_placeholders",
+            "template": MISSING_TEMPLATE,
+            "error": "Unfilled placeholders: customer_name",
+            "missing_placeholders": ["customer_name"],
+        },
+    )
+    assert resolved.failed is False
+    assert resolved.response.action == "send"
+    assert resolved.response.mode == "fallback"
+    assert resolved.response.format == "text"
+    assert resolved.response.body == "Fallback message"
+    assert resolved.response.template_id is None
+    assert resolved.response.missing_placeholders == ["customer_name"]
+

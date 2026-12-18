@@ -489,7 +489,7 @@ At runtime:
 - The drafting agent is built with `create_agent` (a compiled LangGraph graph) and `response_format` set to the Pydantic `DraftResult { body, missing_placeholders }`. It calls tools itself from their names, descriptions, and parameter schemas; there is no pre-fetching step.
 - The loop is bounded by `response.max_tool_rounds` through the agent graph's recursion limit (two graph steps per tool round plus room for the initial and final model calls), and by a 120-second wall-clock timeout. Exceeding either is an `llm_error`.
 - Transient provider failures are retried by the model client before surfacing as an `llm_error`.
-- A tool handler exception or invalid tool execution is an `llm_error`. The model does not see a fabricated tool result; the run stores the tool call with its error and the tenant fallback policy decides between fallback message and `502`.
+- A tool handler exception propagates instead of becoming a fabricated tool result, so it surfaces as an `llm_error`; the run stores the tool call with its error and the tenant fallback policy decides between fallback message and `502`. Invalid tool arguments are returned to the model as a tool error so it can retry within the loop bound.
 - Tool calls (name, arguments, result, error, duration) are recorded in the run through a per-request context, so concurrent requests stay isolated.
 - Keep tool handlers read-only or idempotent where possible; the model chooses when and how often to call them within the loop bound.
 
