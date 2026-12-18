@@ -1,0 +1,57 @@
+namespace: acme-ecom
+
+drafting:
+  provider: gemini
+  model: gemini-3.5-flash-lite
+
+embedding:
+  provider: gemini
+  model: gemini-embedding-2
+
+response:
+  mode: template              # template | free_form
+  delivery: draft             # draft | send
+  template_matching:
+    method: tags              # tags | similarity
+    similarity_threshold: 0.6  # tune for your embedding model
+  max_tool_rounds: 5
+  fallback:
+    message: "Thanks for reaching out. Our team will get back to you shortly."
+    on_no_match: true
+    on_unfilled_template: true
+    on_llm_error: true
+
+instructions:
+  system_prompt: |
+    You are the support assistant for Acme Ecom. Match the brand voice:
+    warm, concise, and plain-spoken. Use the customer's name when it is known.
+    Never invent prices, availability, order facts, or policies.
+  examples:
+    - "Customer: Where is my order 1234? / Reply: Hi Daniel, thanks for checking in. Order 1234 has shipped with UPS and should arrive by December 20."
+    - "Customer: Do you have the X200 battery pack? / Reply: Hi Daniel, thanks for your interest in the X200 battery pack. Our team will follow up shortly with more details."
+
+templates:
+  - id: order_status_reply
+    format: text              # text | html
+    match: all                # all | any
+    tags: [product_issue]
+    scenario: "Customer asks about the status, shipment, or delivery of an existing order."
+    priority: 0
+    body: |
+      Hi {{customer_name}},
+
+      Thanks for checking in about order {{order_id}}. {{order_status}}
+
+      Best,
+      Acme Support
+
+  - id: product_inquiry_reply
+    format: html
+    match: all
+    tags: [product_inquiry]
+    scenario: "Customer asks about product features, price, or availability."
+    priority: 0
+    body: |
+      <p>Hi {{customer_name}},</p>
+      <p>Thanks for your interest in {{product_name}}. A member of our team will follow up shortly with more details.</p>
+      <p>Best,<br>Acme Support</p>

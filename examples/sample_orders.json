@@ -1,0 +1,16 @@
+{
+  "1234": {
+    "status": "shipped",
+    "carrier": "UPS",
+    "tracking_number": "1Z999AA10123456784",
+    "items": ["X200 replacement battery pack"],
+    "estimated_delivery": "2026-12-20"
+  },
+  "5678": {
+    "status": "processing",
+    "carrier": null,
+    "tracking_number": null,
+    "items": ["X200 travel charger"],
+    "estimated_delivery": "2026-12-23"
+  }
+}
