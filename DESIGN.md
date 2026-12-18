@@ -1,8 +1,8 @@
 # Email Drafter — Design Notes
 
-Status: **design decisions captured; ready for implementation.**
+Status: **implemented (v0.1).**
 Last updated: 2026-12-18
-Purpose: capture every agreed decision so nothing is lost between sessions.
+Purpose: capture every agreed decision, trade-off, and implementation detail.
 
 ---
 
@@ -154,8 +154,10 @@ templates:
   template fetching.
 - `embedding.provider/model` is used both when seeding template scenarios and
   when embedding incoming email at request time. API-based embeddings only; no
-  local embedding model in v1. The same model must be used on both sides; if
-  the embedding model changes, template scenarios must be re-embedded.
+  local embedding model in v1. The same model must be used on both sides. Upsert
+  recomputes every scenario embedding; an explicit admin reload re-embeds only
+  templates whose scenario text or embedding model changed, and startup uses
+  the stored vectors without calling the embedding API.
 - `response.max_tool_rounds` bounds the agent tool loop.
 - `response.fallback` is optional:
   - If `message` is absent, fallback is off for all cases.
@@ -178,8 +180,16 @@ configurable) and are reloaded on restart/admin reload. Each template has:
 - `namespace`, `template_id`, `format` (`text` | `html`), `body` with
   `{{placeholder}}` placeholders
 - `tags` used for tag-based matching, plus `match: all | any`
-- `scenario` text for similarity matching, plus its stored embedding vector
+- `scenario` text for similarity matching, plus its stored embedding vector,
+  `embedding_model`, and `embedded_scenario` (the text that was embedded)
 - `priority` for ordering when more than one template matches
+
+Upsert (`POST /admin/tenants`) computes all scenario embeddings before writing,
+so an embedding failure saves nothing and returns `502 embedding_failed`. If the
+build after saving fails, the config and templates are stored, the tenant is
+marked `error`, and the last-known-good runtime stays cached. Changing scenario
+text or the embedding model in Mongo is applied on the next explicit reload,
+which re-embeds the changed templates.
 
 Matching:
 
@@ -213,8 +223,13 @@ Behavior:
 - Built with LangChain/LangGraph's prebuilt agent (`create_agent`), which is a
   compiled LangGraph graph. Tools are bound to the model; the loop continues
   until the model stops calling tools or returns structured output.
-- Loop bound: `max_tool_rounds` (mapped to the graph's recursion limit). If
-  exceeded, handle as an LLM failure.
+- Loop bound: `max_tool_rounds` (mapped to the graph's recursion limit as
+  `2 * max_tool_rounds + 4` graph steps). A 120-second wall-clock timeout also
+  wraps the agent call. Exceeding either is handled as an LLM failure.
+- Model clients retry transient provider failures; tool handler exceptions
+  propagate instead of becoming fabricated tool results and are also handled as
+  an LLM failure. Tool calls (name, arguments, result, error, duration) are
+  recorded per request with a `ContextVar`.
 - Structured output: a Pydantic `DraftResult { body: str, missing_placeholders:
   list[str] }` passed as `response_format`. LangChain picks the provider's
   native structured output or tool-calling strategy automatically. No separate
@@ -226,8 +241,13 @@ Behavior:
   exist. Config files cannot define tools.
 - At runtime, enabled registry entries for the tenant are resolved to their
   code handlers and passed to the agent. Code is the execution source; Mongo is
-  the per-tenant availability and description source.
-- Seed script: `scripts/seed_tools.py --namespace <namespace>`.
+  the per-tenant availability and description source. A registry entry pointing
+  at a missing handler fails the tenant build.
+- Seed script: `scripts/seed_tools.py --namespace <namespace>`. It inserts
+  entries that do not exist yet and skips existing ones, so edits in Mongo
+  (`description`, `parameters`, `enabled`) survive re-seeding. Reload applies
+  registry changes. The example `lookup_order_status` tool reads
+  `examples/sample_orders.json`.
 
 ---
 
@@ -242,7 +262,9 @@ Both modes use the same flow:
   `Auto-Submitted: auto-replied`).
 
 The drafter returns `action` (`draft` | `send` | `none`) and `format` (`text` |
-`html`) with the body. The connector performs the provider operation:
+`html`) with the body. Any produced body, including a fallback reply, carries
+the tenant's `delivery` action; `action: none` is returned only when no template
+matches and `on_no_match` is off. The connector performs the provider operation:
 
 - **Gmail:** send/draft uses a raw RFC 2822 MIME message (base64url) with
   matching `Subject`, `In-Reply-To`, `References`, and `threadId`. HTML bodies
@@ -292,9 +314,14 @@ Response:
 - `template_id` is null for free-form, fallback, and none.
 - `fallback_reason` is `no_match`, `unfilled_placeholders`, or `llm_error` when
   `mode` is `fallback`, otherwise null.
-- When fallback is disabled for an error case (LLM/provider/tool/loop error,
-  unfilled placeholders), the request fails with `502 drafting_failed`,
-  consistent with the tagging service; the failed run is stored with the error.
+- `missing_placeholders` lists unfilled placeholder names when fallback was
+  triggered by `unfilled_placeholders`; otherwise it is empty.
+- When no template matches and `on_no_match` is off, the response has
+  `action: none`, `mode: none`, `format: text`, `body: null`.
+- When fallback is disabled for an error case (LLM/provider/tool/loop/timeout/
+  structured-output/embedding error, unfilled placeholders), the request fails
+  with `502 drafting_failed`, consistent with the tagging service; the failed
+  run is stored with the error detail and `run_id`.
 - Runs store the email context, tags, mode, template used, tool calls, final
   output, and error for audit and debugging.
 
@@ -316,33 +343,59 @@ Response:
 | D10 | Embeddings use provider APIs (config `embedding.provider/model`, API keys from env). Same model for template seeding and requests; re-embed templates on model change. Incoming text for similarity is subject + latest inbound message. | Simple and reliable; no local embedding stack or vector database. Cosine similarity runs in process over the tenant's templates. |
 | D11 | Tag matching is config-based: per-template `match: all | any` (default `all`), highest `priority` wins, then `template_id`. | Deterministic and easy to override per template. |
 | D12 | Mongo is the source of truth after the YAML config is seeded; edits apply on restart or admin reload, like the tagging service. | Consistent with existing services. |
-| D13 | Fallback config: `message` optional (absent = off); when present, `on_no_match`, `on_unfilled_template`, `on_llm_error` toggle each case independently. `on_llm_error` covers provider/tool/loop/structured-output failures. | User asked for independent on/off per case. |
+| D13 | Fallback config: `message` optional (absent = off); when present, `on_no_match`, `on_unfilled_template`, `on_llm_error` toggle each case independently. `on_llm_error` covers provider/tool/loop/timeout/structured-output/embedding failures. | Independent on/off per case. |
 | D14 | Templates carry `format: text | html`. HTML templates are returned with `format: html`; the connector writes valid HTML for Gmail/Outlook. | Template authors decide the format; connector handles MIME/Graph formatting. |
 | D15 | `{{name}}` placeholders; the LLM returns structured output `{ body, missing_placeholders }` via LangChain `response_format`. | Deterministic detection of unfilled placeholders without a validator node. |
 | D16 | Agent loop uses LangChain/LangGraph `create_agent`; tool loop bounded by `max_tool_rounds`; structured output via Pydantic `response_format`. | Minimal custom code; prebuilt agent is the standard LangGraph agent loop. |
+| D17 | Template embeddings are computed before upsert writes; explicit reload refreshes only stale template embeddings; startup loads stored vectors. | No half-seeded tenants from embedding failures, no embedding calls on startup, and Mongo edits take effect on reload. |
+| D18 | `config_version` lives on the tenant document and increments on upsert. Build status and error live on the tenant; there is no separate build-history collection. Cached runtime version is reported as `active_config_version`. Last-known-good runtime stays cached after a failed build. | Simpler than versioned graph history while keeping admin visibility and safe reloads. |
+| D19 | Tool seeding inserts missing registry entries and skips existing ones. | Consistent with prompt seeding; Mongo edits survive re-seeding. |
+| D20 | Code checks both the model's `missing_placeholders` report and leftover `{{...}}` tokens in the generated body. | Catches a model that leaves a placeholder behind without reporting it. |
 
 ---
 
-## 10. Implementation notes (pending code)
+## 10. Implementation notes
 
-- Use the same project conventions as `email-tagging` and `email-connector`:
-  async FastAPI, async PyMongo (`AsyncMongoClient`), settings from env,
-  `X-API-Key` auth (`API_KEY` / `ADMIN_API_KEY`), `GET /health` unauthenticated,
-  no IDs in URL paths, `.env`-driven provider keys
-  (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).
+- Matches the `email-tagging` and `email-connector` conventions: async FastAPI,
+  async PyMongo (`AsyncMongoClient`), settings from env, `X-API-Key` auth
+  (`API_KEY` / `ADMIN_API_KEY`), `GET /health` unauthenticated, no IDs in URL
+  paths, `.env`-driven provider keys (`GEMINI_API_KEY`, `OPENAI_API_KEY`,
+  `ANTHROPIC_API_KEY`).
 - Collections (env-configurable names): `tenants`, `templates`,
-  `tool_registry`, `runs` (exact names and indexes decided during build).
-- Seed flow: tenant config (YAML/JSON) → Mongo; computes scenario embeddings
-  with the configured embedding API; tools seeded separately from code.
-- Admin routes parallel the tagging service: upsert tenant config, reload,
-  delete, list; prompt/template edits apply on reload.
-- OpenAI and Gemini provide embeddings APIs; Anthropic does not, so the
-  embedding provider accepts `gemini` or `openai`.
+  `tool_registry`, `runs`.
+  - Unique indexes: `tenants.namespace`; `(namespace, template_id)` on
+    `templates`; `(namespace, name)` on `tool_registry`; `runs.run_id`.
+  - Query indexes: `(namespace, created_at desc)` and `(namespace, message_id)`
+    on `runs`.
+- Seed flow: tenant config (YAML/JSON) → validate → embed template scenarios →
+  upsert tenant doc, increment `config_version`, replace templates for that
+  namespace → build runtime (templates + enabled tools) → cache on success.
+  Tools are seeded separately from code with `scripts/seed_tools.py`.
+- Admin routes parallel the tagging service: `POST /admin/tenants`,
+  `POST /admin/tenant/reload`, `POST /admin/reload`, `POST /admin/tenant/delete`,
+  `GET /admin/tenants`. Build results use
+  `{namespace, config_version, status, error}`. Deleting a tenant removes the
+  tenant document and unloads its cache; templates, tool registry entries, and
+  runs stay in Mongo.
+- Embedding provider accepts `gemini` or `openai`; Anthropic provides no
+  embeddings API. Drafting accepts `gemini`, `openai`, or `anthropic`.
+- Module layout:
+  - API: `app/main.py`, `app/routes.py`, `app/auth.py`, `app/errors.py`
+  - Config/data: `app/settings.py`, `app/schemas.py`, `app/tenant_config.py`,
+    `app/db.py`
+  - Core: `app/graph.py` (tenant StateGraph + runtime build),
+    `app/outcomes.py` (draft/fallback/none/failure resolution),
+    `app/agent.py` (agent build and bounded run), `app/tenant_registry.py`
+    (cache, seeding, reload, versions)
+  - Templates/embeddings/prompts: `app/templates.py`, `app/placeholders.py`,
+    `app/embeddings.py`, `app/prompts.py`
+  - Tools: `app/tools/base.py`, `app/tools/example.py`,
+    `app/tools/runtime.py`, `scripts/seed_tools.py`
+- Run resolution (`app/outcomes.py`) is a pure function over graph state so the
+  API route only handles persistence and HTTP responses.
 
 ---
 
 ## 11. Remaining questions
 
-None blocking. No additional inputs are needed from the user to start the
-build; provider API keys already used by the tagging service cover drafting and
-embeddings.
+None. Every design question raised before implementation is resolved above.
