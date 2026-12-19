@@ -302,6 +302,16 @@ For an HTML template, `format` is `"html"` and `body` is the HTML fragment with 
 
 The connector writes HTML bodies as HTML (Gmail `text/html` MIME part; Outlook draft body `contentType: "Html"`).
 
+### In Gmail
+
+The [connector](https://github.com/Jai-Keshav-Sharma/email-connector) renders and delivers the returned reply. With `action: draft`, the reply is staged in the thread for review:
+
+![Gmail thread with a product_inquiry label and a generated reply draft](docs/screenshots/gmail-draft-reply.png)
+
+With `action: send`, the reply is delivered in the same thread; the inbound message can carry several tags at once:
+
+![Gmail thread with payment_issue, product_issue, and quality_issue labels and a sent reply](docs/screenshots/gmail-sent-reply.png)
+
 A few things worth knowing:
 
 - `action` is `draft` or `send` from `response.delivery` whenever a body is produced (including fallback); it is `none` when no reply is produced.
